@@ -58,14 +58,13 @@ class MaskingGenerator:
                 top = random.randint(0, self.height - h)
                 left = random.randint(0, self.width - w)
 
-                num_masked = mask[top : top + h, left : left + w].sum()
+                region = mask[top : top + h, left : left + w]
+                num_masked = int(np.count_nonzero(region))
+                newly_masked = h * w - num_masked
                 # Overlap
-                if 0 < h * w - num_masked <= max_mask_patches:
-                    for i in range(top, top + h):
-                        for j in range(left, left + w):
-                            if mask[i, j] == 0:
-                                mask[i, j] = 1
-                                delta += 1
+                if 0 < newly_masked <= max_mask_patches:
+                    region[:] = True
+                    delta += newly_masked
 
                 if delta > 0:
                     break
