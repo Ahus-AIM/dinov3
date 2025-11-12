@@ -19,21 +19,32 @@ class MaskingGenerator:
         min_aspect=0.3,
         max_aspect=None,
     ):
-        if not isinstance(input_size, tuple):
-            input_size = (input_size,) * 2
-        self.height, self.width = input_size
+        if isinstance(input_size, int):
+            input_size = (1, input_size, input_size)
+        elif isinstance(input_size, tuple):
+            if len(input_size) == 2:
+                input_size = (1, *input_size)
+            elif len(input_size) != 3:
+                raise ValueError(f"Expected 2D or 3D input_size, got {input_size}")
+        else:
+            raise TypeError(f"Unsupported input_size type: {type(input_size)}")
 
-        self.num_patches = self.height * self.width
+        self.timeslices, self.height, self.width = input_size
+
+        self.num_patches = self.timeslices * self.height * self.width
         self.num_masking_patches = num_masking_patches
 
         self.min_num_patches = min_num_patches
-        self.max_num_patches = num_masking_patches if max_num_patches is None else max_num_patches
+        self.max_num_patches = (
+            num_masking_patches if max_num_patches is None else max_num_patches
+        )
 
         max_aspect = max_aspect or 1 / min_aspect
         self.log_aspect_ratio = (math.log(min_aspect), math.log(max_aspect))
 
     def __repr__(self):
-        repr_str = "Generator(%d, %d -> [%d ~ %d], max = %d, %.3f ~ %.3f)" % (
+        repr_str = "Generator(T=%d, H=%d, W=%d -> [%d ~ %d], max = %d, %.3f ~ %.3f)" % (
+            self.timeslices,
             self.height,
             self.width,
             self.min_num_patches,
@@ -45,30 +56,39 @@ class MaskingGenerator:
         return repr_str
 
     def get_shape(self):
-        return self.height, self.width
+        return self.timeslices, self.height, self.width
 
     def _mask(self, mask, max_mask_patches):
         delta = 0
         for _ in range(10):
-            target_area = random.uniform(self.min_num_patches, max_mask_patches)
+            target_volume = random.uniform(self.min_num_patches, max_mask_patches)
+            depth = 1 if self.timeslices == 1 else random.randint(1, min(self.timeslices, int(round(target_volume))))
+            depth = max(depth, 1)
+            target_area = max(target_volume / depth, 1.0)
             aspect_ratio = math.exp(random.uniform(*self.log_aspect_ratio))
             h = int(round(math.sqrt(target_area * aspect_ratio)))
             w = int(round(math.sqrt(target_area / aspect_ratio)))
-            if w < self.width and h < self.height:
-                top = random.randint(0, self.height - h)
-                left = random.randint(0, self.width - w)
+            h = min(max(h, 1), self.height)
+            w = min(max(w, 1), self.width)
+            if depth > self.timeslices:
+                depth = self.timeslices
 
-                num_masked = mask[top : top + h, left : left + w].sum()
+            if h <= self.height and w <= self.width:
+                top = random.randint(0, self.height - h) if h < self.height else 0
+                left = random.randint(0, self.width - w) if w < self.width else 0
+                front = random.randint(0, self.timeslices - depth) if depth < self.timeslices else 0
+
+                block = mask[front : front + depth, top : top + h, left : left + w]
+                num_masked = block.sum()
+                block_size = block.size
+                newly_masked = block_size - num_masked
                 # Overlap
-                if 0 < h * w - num_masked <= max_mask_patches:
-                    for i in range(top, top + h):
-                        for j in range(left, left + w):
-                            if mask[i, j] == 0:
-                                mask[i, j] = 1
-                                delta += 1
+                if 0 < newly_masked <= max_mask_patches:
+                    block[:] = True
+                    delta += newly_masked
 
-                if delta > 0:
-                    break
+            if delta > 0:
+                break
         return delta
 
     def __call__(self, num_masking_patches=0):
@@ -76,7 +96,8 @@ class MaskingGenerator:
         mask_count = 0
         while mask_count < num_masking_patches:
             max_mask_patches = num_masking_patches - mask_count
-            max_mask_patches = min(max_mask_patches, self.max_num_patches)
+            if self.max_num_patches is not None:
+                max_mask_patches = min(max_mask_patches, self.max_num_patches)
 
             delta = self._mask(mask, max_mask_patches)
             if delta == 0:
@@ -89,6 +110,14 @@ class MaskingGenerator:
     def complete_mask_randomly(self, mask, num_masking_patches):
         shape = mask.shape
         m2 = mask.flatten()
-        to_add = np.random.choice(np.where(~m2)[0], size=num_masking_patches - m2.sum(), replace=False)
-        m2[to_add] = True
+        remaining = int(num_masking_patches - m2.sum())
+        if remaining <= 0:
+            return m2.reshape(shape)
+
+        available = np.where(~m2)[0]
+        if remaining > len(available):
+            remaining = len(available)
+        if remaining > 0:
+            to_add = np.random.choice(available, size=remaining, replace=False)
+            m2[to_add] = True
         return m2.reshape(shape)

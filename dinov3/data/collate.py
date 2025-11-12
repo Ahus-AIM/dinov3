@@ -24,10 +24,16 @@ def collate_data_and_cast(
     collated_global_crops = torch.stack(
         [s[0]["global_crops"][i] for i in range(n_global_crops) for s in samples_list]
     )  # [n_global_crops, B, ...]
-    collated_local_crops = torch.stack([s[0]["local_crops"][i] for i in range(n_local_crops) for s in samples_list])
+    collated_local_crops = torch.stack(
+        [s[0]["local_crops"][i] for i in range(n_local_crops) for s in samples_list]
+    )
     if "gram_teacher_crops" in samples_list[0][0]:
         collated_gram_teacher_crops = torch.stack(
-            [s[0]["gram_teacher_crops"][i] for i in range(n_global_crops) for s in samples_list]
+            [
+                s[0]["gram_teacher_crops"][i]
+                for i in range(n_global_crops)
+                for s in samples_list
+            ]
         )  # [n_global_crops, B, ...]
     else:
         collated_gram_teacher_crops = None
@@ -62,7 +68,11 @@ def collate_data_and_cast(
     collated_masks = torch.stack(masks_list).flatten(1)
     mask_indices_list = collated_masks.flatten().nonzero().flatten()
 
-    masks_weight = (1 / collated_masks.sum(-1).clamp(min=1.0)).unsqueeze(-1).expand_as(collated_masks)[collated_masks]
+    masks_weight = (
+        (1 / collated_masks.sum(-1).clamp(min=1.0))
+        .unsqueeze(-1)
+        .expand_as(collated_masks)[collated_masks]
+    )
 
     out = {
         "collated_global_crops": collated_global_crops.to(dtype),
@@ -71,10 +81,37 @@ def collate_data_and_cast(
         "mask_indices_list": mask_indices_list,
         "masks_weight": masks_weight,
         "upperbound": upperbound,
-        "n_masked_patches": torch.full((1,), fill_value=mask_indices_list.shape[0], dtype=torch.long),
+        "n_masked_patches": torch.full(
+            (1,), fill_value=mask_indices_list.shape[0], dtype=torch.long
+        ),
     }
     if collated_gram_teacher_crops is not None:
         out["collated_gram_teacher_crops"] = collated_gram_teacher_crops.to(dtype)
+
+    metadata_entries = []
+    has_metadata = False
+    metadata_keys = (
+        "angle_rad",
+        "min_depth",
+        "max_depth",
+        "delta_time",
+    )  # , "tilt_rad")
+    for sample, target in samples_list:
+        entry = None
+        if isinstance(sample, dict):
+            entry = sample.get("metadata")
+        if entry is None and isinstance(target, dict):
+            entry = target.get("metadata")
+            if entry is None:
+                filtered = {k: target.get(k) for k in metadata_keys if k in target}
+                entry = filtered if filtered else None
+        metadata_entries.append(entry)
+        if entry is not None:
+            has_metadata = True
+
+    if has_metadata:
+        out["metadata"] = metadata_entries
+
     return out
 
 
@@ -83,10 +120,16 @@ def get_batch_subset(collated_data_batch, divide_by):
     old_bs = collated_data_batch["collated_global_crops"].shape[0] // 2
     target_bs = (old_bs + divide_by - 1) // divide_by
     collated_global_crops = (
-        collated_data_batch["collated_global_crops"].unflatten(0, (2, old_bs)).narrow(1, 0, target_bs).flatten(0, 1)
+        collated_data_batch["collated_global_crops"]
+        .unflatten(0, (2, old_bs))
+        .narrow(1, 0, target_bs)
+        .flatten(0, 1)
     )
     collated_local_crops = (
-        collated_data_batch["collated_local_crops"].unflatten(0, (-1, old_bs)).narrow(1, 0, target_bs).flatten(0, 1)
+        collated_data_batch["collated_local_crops"]
+        .unflatten(0, (-1, old_bs))
+        .narrow(1, 0, target_bs)
+        .flatten(0, 1)
     )
 
     masks_old_bs = collated_data_batch["collated_masks"].shape[0] // 2
@@ -103,10 +146,18 @@ def get_batch_subset(collated_data_batch, divide_by):
         _unbind = list(collated_data_batch["collated_masks"].unbind(0))
         random.shuffle(_unbind)
         _bind = torch.stack(_unbind, dim=0)
-        collated_masks = _bind.unflatten(0, (2, masks_old_bs)).narrow(1, 0, masks_target_bs).flatten(0, 1)
+        collated_masks = (
+            _bind.unflatten(0, (2, masks_old_bs))
+            .narrow(1, 0, masks_target_bs)
+            .flatten(0, 1)
+        )
         mask_indices_list = collated_masks.flatten().nonzero().flatten()
 
-    masks_weight = (1 / collated_masks.sum(-1).clamp(min=1.0)).unsqueeze(-1).expand_as(collated_masks)[collated_masks]
+    masks_weight = (
+        (1 / collated_masks.sum(-1).clamp(min=1.0))
+        .unsqueeze(-1)
+        .expand_as(collated_masks)[collated_masks]
+    )
     upperbound = collated_data_batch["upperbound"]
 
     new_batch = {
@@ -116,10 +167,14 @@ def get_batch_subset(collated_data_batch, divide_by):
         "mask_indices_list": mask_indices_list,
         "masks_weight": masks_weight,
         "upperbound": upperbound,
-        "n_masked_patches": torch.full((1,), fill_value=mask_indices_list.shape[0], dtype=torch.long),
+        "n_masked_patches": torch.full(
+            (1,), fill_value=mask_indices_list.shape[0], dtype=torch.long
+        ),
     }
 
     if "global_batch_size" in collated_data_batch.keys():
-        new_batch["global_batch_size"] = collated_data_batch["global_batch_size"] // divide_by
+        new_batch["global_batch_size"] = (
+            collated_data_batch["global_batch_size"] // divide_by
+        )
 
     return new_batch

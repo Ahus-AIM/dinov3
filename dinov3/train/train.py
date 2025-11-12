@@ -41,7 +41,9 @@ from dinov3.train.multidist_meta_arch import MultiDistillationMetaArch
 from dinov3.train.ssl_meta_arch import SSLMetaArch
 
 assert torch.__version__ >= (2, 1)
-torch.backends.cuda.matmul.allow_tf32 = True  # pytorch 1.12 sets this to false by default
+torch.backends.cuda.matmul.allow_tf32 = (
+    True  # pytorch 1.12 sets this to false by default
+)
 torch.backends.cudnn.benchmark = False  # True
 
 logger = logging.getLogger("dinov3")
@@ -49,13 +51,17 @@ logger = logging.getLogger("dinov3")
 
 def get_args_parser(add_help: bool = True):
     parser = argparse.ArgumentParser("DINOv3 training", add_help=add_help)
-    parser.add_argument("--config-file", default="", metavar="FILE", help="path to config file")
+    parser.add_argument(
+        "--config-file", default="", metavar="FILE", help="path to config file"
+    )
     parser.add_argument(
         "--no-resume",
         action="store_true",
         help="Whether to not attempt to resume from the checkpoint directory. ",
     )
-    parser.add_argument("--eval-only", action="store_true", help="perform evaluation only")
+    parser.add_argument(
+        "--eval-only", action="store_true", help="perform evaluation only"
+    )
     parser.add_argument("--eval", type=str, default="", help="Eval type to perform")
     parser.add_argument(
         "--eval_pretrained_weights",
@@ -87,16 +93,24 @@ For python-based LazyConfig, use "path.key=value".
     )
     parser.add_argument("--test-ibot", action="store_true", help="test ibot")
     parser.add_argument("--profiling", action="store_true", help="do profiling")
-    parser.add_argument("--dump-fsdp-weights", action="store_true", help="dump fsdp weights")
-    parser.add_argument("--record_ref_losses", action="store_true", help="record reference losses")
+    parser.add_argument(
+        "--dump-fsdp-weights", action="store_true", help="dump fsdp weights"
+    )
+    parser.add_argument(
+        "--record_ref_losses", action="store_true", help="record reference losses"
+    )
     parser.add_argument("--ref_losses_path", default="", type=str)
-    parser.add_argument("--multi-distillation", action="store_true", help="run multi-distillation")
+    parser.add_argument(
+        "--multi-distillation", action="store_true", help="run multi-distillation"
+    )
 
     return parser
 
 
 def build_optimizer(cfg, params_groups):
-    return torch.optim.AdamW(params_groups, betas=(cfg.optim.adamw_beta1, cfg.optim.adamw_beta2))
+    return torch.optim.AdamW(
+        params_groups, betas=(cfg.optim.adamw_beta1, cfg.optim.adamw_beta2)
+    )
 
 
 def build_schedulers(cfg):
@@ -139,9 +153,9 @@ def build_schedulers(cfg):
     teacher_temp_schedule = CosineScheduler(**teacher_temp)
     last_layer_lr_schedule = CosineScheduler(**lr)
 
-    last_layer_lr_schedule.schedule[: cfg.optim["freeze_last_layer_epochs"] * OFFICIAL_EPOCH_LENGTH] = (
-        0  # mimicking the original schedules
-    )
+    last_layer_lr_schedule.schedule[
+        : cfg.optim["freeze_last_layer_epochs"] * OFFICIAL_EPOCH_LENGTH
+    ] = 0  # mimicking the original schedules
     logger.info("Schedulers ready.")
     return (
         lr_schedule,
@@ -167,8 +181,12 @@ def build_schedulers_v2(cfg):
             f"Scaling rule {cfg.optim.scaling_rule}, LR peak {cfg.schedules.lr.peak} -> {lr_peak}, LR end {cfg.schedules.lr.end} -> {lr_end}"
         )
     elif cfg.optim.scaling_rule == "sqrt_wrt_1024":
-        lr_peak *= 4 * math.sqrt(cfg.train.batch_size_per_gpu * distributed.get_world_size() / 1024.0)
-        lr_end *= 4 * math.sqrt(cfg.train.batch_size_per_gpu * distributed.get_world_size() / 1024.0)
+        lr_peak *= 4 * math.sqrt(
+            cfg.train.batch_size_per_gpu * distributed.get_world_size() / 1024.0
+        )
+        lr_end *= 4 * math.sqrt(
+            cfg.train.batch_size_per_gpu * distributed.get_world_size() / 1024.0
+        )
         logger.info(
             f"Scaling rule {cfg.optim.scaling_rule}, LR peak {cfg.schedules.lr.peak} -> {lr_peak}, LR end {cfg.schedules.lr.end} -> {lr_end}"
         )
@@ -182,7 +200,9 @@ def build_schedulers_v2(cfg):
         warmup_iterations=iter_per_epoch * cfg.schedules.lr.warmup_epochs,
         total_iterations=total_iterations,
         cosine_iterations=(
-            iter_per_epoch * cfg.schedules.lr.cosine_epochs if "cosine_epochs" in cfg.schedules.lr else None
+            iter_per_epoch * cfg.schedules.lr.cosine_epochs
+            if "cosine_epochs" in cfg.schedules.lr
+            else None
         ),
     )
     last_layer_lr = lr.copy()
@@ -206,7 +226,9 @@ def build_schedulers_v2(cfg):
         warmup_iterations=iter_per_epoch * cfg.schedules.momentum.warmup_epochs,
         total_iterations=total_iterations,
         cosine_iterations=(
-            iter_per_epoch * cfg.schedules.momentum.cosine_epochs if "cosine_epochs" in cfg.schedules.momentum else None
+            iter_per_epoch * cfg.schedules.momentum.cosine_epochs
+            if "cosine_epochs" in cfg.schedules.momentum
+            else None
         ),
     )
     teacher_temp = linear_warmup_cosine_decay(
@@ -248,7 +270,11 @@ def do_test(cfg, model, iteration, process_group, do_low_freq=False):
         torch.distributed.barrier()
         teacher_backbone = model.model_ema
         save_checkpoint(
-            ckpt_dir=ckpt_path, iteration=iteration, model=teacher_backbone, overwrite=True, process_group=process_group
+            ckpt_dir=ckpt_path,
+            iteration=iteration,
+            model=teacher_backbone,
+            overwrite=True,
+            process_group=process_group,
         )
         if not distributed.is_subgroup_main_process():
             return
@@ -273,15 +299,26 @@ def build_data_loader_from_cfg(
     # Collate function
     img_size = cfg.crops.global_crops_size
     patch_size = cfg.student.patch_size
-    n_tokens = (img_size // patch_size) ** 2
+
+    # TODO: Fix for 2D
+    n_tokens = (img_size // patch_size) ** 2 * cfg.crops.temporal_size
     mask_generator = MaskingGenerator(
-        input_size=(img_size // patch_size, img_size // patch_size),
+        input_size=(
+            cfg.crops.temporal_size,
+            img_size // patch_size,
+            img_size // patch_size,
+        ),
         max_num_patches=0.5 * img_size // patch_size * img_size // patch_size,
     )
 
     if cfg.multidistillation.enabled:
-        assert cfg.multidistillation.global_batch_size % distributed.get_subgroup_size() == 0
-        local_batch_size = cfg.multidistillation.global_batch_size // distributed.get_subgroup_size()
+        assert (
+            cfg.multidistillation.global_batch_size % distributed.get_subgroup_size()
+            == 0
+        )
+        local_batch_size = (
+            cfg.multidistillation.global_batch_size // distributed.get_subgroup_size()
+        )
         dataloader_batch_size_per_gpu = (
             cfg.multidistillation.global_batch_size + (distributed.get_world_size() - 1)
         ) // distributed.get_world_size()
@@ -315,7 +352,11 @@ def build_data_loader_from_cfg(
     if isinstance(dataset, torch.utils.data.IterableDataset):
         sampler_type = SamplerType.INFINITE
     else:
-        sampler_type = SamplerType.SHARDED_INFINITE if cfg.train.cache_dataset else SamplerType.INFINITE
+        sampler_type = (
+            SamplerType.SHARDED_INFINITE
+            if cfg.train.cache_dataset
+            else SamplerType.INFINITE
+        )
 
     data_loader = make_data_loader(
         dataset=dataset,
@@ -338,14 +379,19 @@ def build_multi_resolution_data_loader_from_cfg(
     seed=65537,
 ):
     global_crops_sizes = (
-        [cfg.crops.global_crops_size] if isinstance(cfg.crops.global_crops_size, int) else cfg.crops.global_crops_size
+        [cfg.crops.global_crops_size]
+        if isinstance(cfg.crops.global_crops_size, int)
+        else cfg.crops.global_crops_size
     )
     local_crops_sizes = (
-        [cfg.crops.local_crops_size] if isinstance(cfg.crops.local_crops_size, int) else cfg.crops.local_crops_size
+        [cfg.crops.local_crops_size]
+        if isinstance(cfg.crops.local_crops_size, int)
+        else cfg.crops.local_crops_size
     )
     gram_teacher_crops_sizes = (
         [cfg.crops.gram_teacher_crops_size]
-        if cfg.crops.gram_teacher_crops_size is None or isinstance(cfg.crops.gram_teacher_crops_size, int)
+        if cfg.crops.gram_teacher_crops_size is None
+        or isinstance(cfg.crops.gram_teacher_crops_size, int)
         else cfg.crops.gram_teacher_crops_size
     )
     loader_ratios = (
@@ -353,10 +399,19 @@ def build_multi_resolution_data_loader_from_cfg(
         if type(cfg.crops.global_local_crop_pairs_ratios) in [int, float]
         else cfg.crops.global_local_crop_pairs_ratios
     )
-    assert len(global_crops_sizes) == len(local_crops_sizes) == len(gram_teacher_crops_sizes) == len(loader_ratios)
+    assert (
+        len(global_crops_sizes)
+        == len(local_crops_sizes)
+        == len(gram_teacher_crops_sizes)
+        == len(loader_ratios)
+    )
 
     loaders = []
-    for increment, (global_crops_size_i, local_crops_size_i, gram_teacher_crops_size_i) in enumerate(
+    for increment, (
+        global_crops_size_i,
+        local_crops_size_i,
+        gram_teacher_crops_size_i,
+    ) in enumerate(
         zip(global_crops_sizes, local_crops_sizes, gram_teacher_crops_sizes)
     ):
         cfg_i = copy.deepcopy(cfg)
@@ -364,7 +419,9 @@ def build_multi_resolution_data_loader_from_cfg(
         cfg_i.crops.local_crops_size = local_crops_size_i
         cfg_i.crops.gram_teacher_crops_size = gram_teacher_crops_size_i
         cfg_i.train.seed = cfg.train.seed + increment + 1
-        loaders.append(build_data_loader_from_cfg(cfg=cfg_i, model=model, start_iter=start_iter))
+        loaders.append(
+            build_data_loader_from_cfg(cfg=cfg_i, model=model, start_iter=start_iter)
+        )
 
     if len(loaders) == 1:
         data_loader = loaders[0]
@@ -397,7 +454,9 @@ def do_train(cfg, model, resume=False):
     if cfg.multidistillation.enabled:
         register_dont_save_hooks(
             model,
-            dont_save=[k for k, _ in model.state_dict().items() if k.startswith("teacher")],
+            dont_save=[
+                k for k, _ in model.state_dict().items() if k.startswith("teacher")
+            ],
         )
     model.init_weights()
     start_iter = 0
@@ -432,7 +491,7 @@ def do_train(cfg, model, resume=False):
     metrics_file = os.path.join(cfg.train.output_dir, "training_metrics.json")
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
     # Manual garbage collection
-    gc.disable()
+    #gc.disable()
     gc.collect()
 
     # Training loop
@@ -448,8 +507,12 @@ def do_train(cfg, model, resume=False):
     ):
         # If `start_iter == it_first_update`, we have performed one gram teacher update after
         # iteration `start_iter - 1`, except if we are starting training from scratch and `start_iter == 0`.
-        num_gram_updates = math.ceil((start_iter + 1 - cfg.gram.it_first_update) / cfg.gram.update_frequency)
-        logger.info(f"Gram was updated {num_gram_updates} times before iteration {start_iter}")
+        num_gram_updates = math.ceil(
+            (start_iter + 1 - cfg.gram.it_first_update) / cfg.gram.update_frequency
+        )
+        logger.info(
+            f"Gram was updated {num_gram_updates} times before iteration {start_iter}"
+        )
     consecutive_nan_count = 0
     for data in metric_logger.log_every(
         data_loader,
@@ -482,7 +545,9 @@ def do_train(cfg, model, resume=False):
 
         # Forward backward
         optimizer.zero_grad(set_to_none=True)
-        total_loss, metrics_dict = model.forward_backward(data, teacher_temp=teacher_temp, iteration=it)
+        total_loss, metrics_dict = model.forward_backward(
+            data, teacher_temp=teacher_temp, iteration=it
+        )
 
         # Gradient clipping
         if cfg.optim.clip_grad:
@@ -506,7 +571,12 @@ def do_train(cfg, model, resume=False):
         )
         total_loss = total_loss_all_ranks.mean()
         metrics_values = torch.stack(
-            [torch.as_tensor(v, dtype=torch.float32, device=total_loss.device).detach() for v in metrics_dict.values()]
+            [
+                torch.as_tensor(
+                    v, dtype=torch.float32, device=total_loss.device
+                ).detach()
+                for v in metrics_dict.values()
+            ]
         )
         torch.distributed.all_reduce(
             metrics_values,
@@ -537,7 +607,9 @@ def do_train(cfg, model, resume=False):
             and model.gram_rep_update
             and (it + 1) >= model.gram_it_first_update
             and (it + 1) % model.gram_update_frequency == 0
-            and (cfg.gram.max_updates is None or num_gram_updates < cfg.gram.max_updates)
+            and (
+                cfg.gram.max_updates is None or num_gram_updates < cfg.gram.max_updates
+            )
         ):
             logger.info(f"Updating Gram teacher from EMA teacher after iteration {it}")
             model.update_gram()
@@ -552,7 +624,8 @@ def do_train(cfg, model, resume=False):
 
         # Submit evaluation jobs
         if (
-            cfg.evaluation.eval_period_iterations > 0 and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
+            cfg.evaluation.eval_period_iterations > 0
+            and (iteration + 1) % cfg.evaluation.eval_period_iterations == 0
             # and iteration != max_iter - 1
         ):
             do_test(cfg, model, f"training_{iteration}", process_group=process_subgroup)
@@ -571,7 +644,10 @@ def do_train(cfg, model, resume=False):
             )
             if distributed.is_subgroup_main_process():
                 keep_last_n_checkpoints(ckpt_dir, cfg.checkpointing.max_to_keep)
-                if "keep_every" in cfg.checkpointing and (iteration + 1) % cfg.checkpointing.keep_every == 0:
+                if (
+                    "keep_every" in cfg.checkpointing
+                    and (iteration + 1) % cfg.checkpointing.keep_every == 0
+                ):
                     keep_checkpoint_copy(ckpt_dir / str(iteration))
 
         iteration = iteration + 1
@@ -605,7 +681,9 @@ def main(argv=None):
         "MultiDistillationMetaArch": MultiDistillationMetaArch,
     }.get(cfg.MODEL.META_ARCHITECTURE, None)
     if meta_arch is None:
-        raise ValueError(f"Unknown MODEL.META_ARCHITECTURE {cfg.MODEL.META_ARCHITECTURE}")
+        raise ValueError(
+            f"Unknown MODEL.META_ARCHITECTURE {cfg.MODEL.META_ARCHITECTURE}"
+        )
     logger.info(f"Making meta arch {meta_arch.__name__}")
     with torch.device("meta"):
         model = meta_arch(cfg)
@@ -615,7 +693,11 @@ def main(argv=None):
     model._apply(
         lambda t: torch.full_like(
             t,
-            fill_value=math.nan if t.dtype.is_floating_point else (2 ** (t.dtype.itemsize * 8 - 1)),
+            fill_value=(
+                math.nan
+                if t.dtype.is_floating_point
+                else (2 ** (t.dtype.itemsize * 8 - 1))
+            ),
             device="cuda",
         ),
         recurse=True,

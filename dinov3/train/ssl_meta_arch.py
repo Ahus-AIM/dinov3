@@ -5,7 +5,10 @@
 
 import gc
 import logging
+import math
+from collections.abc import Iterable, Sequence
 from functools import partial
+from typing import Any, Dict
 
 import torch
 from omegaconf import OmegaConf
@@ -14,16 +17,187 @@ from torch import Tensor, nn
 import dinov3.distributed as distributed
 from dinov3.checkpointer import init_fsdp_model_from_checkpoint
 from dinov3.configs import get_default_config
-from dinov3.data import DataAugmentationDINO
+from dinov3.data import DataAugmentationDINO, DataAugmentationDINO3D
 from dinov3.fsdp.ac_compile_parallelize import ac_compile_parallelize
 from dinov3.layers.dino_head import DINOHead
-from dinov3.loss import DINOLoss, GramLoss, KoLeoLoss, KoLeoLossDistributed, iBOTPatchLoss
+from dinov3.loss import (
+    DINOLoss,
+    GramLoss,
+    KoLeoLoss,
+    KoLeoLossDistributed,
+    iBOTPatchLoss,
+)
 from dinov3.models import build_model_from_cfg
 from dinov3.train.cosine_lr_scheduler import linear_warmup_cosine_decay
-from dinov3.train.param_groups import fuse_params_groups, get_params_groups_with_decay_fsdp
+from dinov3.train.param_groups import (
+    fuse_params_groups,
+    get_params_groups_with_decay_fsdp,
+)
 from dinov3.utils import count_parameters
 
 logger = logging.getLogger("dinov3")
+
+_METADATA_KEYS: tuple[str, ...] = (
+    "angle_rad",
+    "min_depth",
+    "max_depth",
+    "delta_time",
+    # "tilt_rad",
+)
+_BACKBONE_METADATA_KEYS: tuple[str, ...] = (
+    "angle_rad",
+    "min_depth",
+    "max_depth",
+    "delta_time",
+)
+
+
+def _stack_metadata(
+    entries: Iterable[Dict[str, Any] | None],
+) -> Dict[str, torch.Tensor]:
+    stacked: Dict[str, torch.Tensor] = {}
+    entries_list = list(entries)
+    if not entries_list:
+        return stacked
+
+    for key in _METADATA_KEYS:
+        values: list[float] = []
+        has_valid = False
+        last_valid = None
+        for item in entries_list:
+            if item is not None and key in item and item[key] is not None:
+                try:
+                    val = float(item[key])
+                    if not math.isnan(val):
+                        has_valid = True
+                        last_valid = val
+                except (TypeError, ValueError):
+                    val = float("nan")
+            else:
+                val = float("nan")
+            if math.isnan(val) and last_valid is not None:
+                values.append(last_valid)
+            else:
+                values.append(val)
+                if not math.isnan(val):
+                    last_valid = val
+        if has_valid:
+            final_vals = [
+                last_valid if math.isnan(v) and last_valid is not None else v for v in values  # type: ignore[arg-type]
+            ]
+            stacked[key] = torch.tensor(final_vals, dtype=torch.float32)
+    return stacked
+
+
+def _move_metadata_to_device(
+    metadata: Dict[str, torch.Tensor] | None, device: torch.device | None
+) -> Dict[str, torch.Tensor] | None:
+    if metadata is None or device is None:
+        return metadata
+    return {
+        key: tensor.to(device=device, dtype=torch.float32)
+        for key, tensor in metadata.items()
+    }
+
+
+def _expand_metadata_for_crops(
+    metadata: Dict[str, torch.Tensor] | None,
+    n_crops: int,
+    batch_size: int,
+    device: torch.device,
+) -> Dict[str, torch.Tensor]:
+    if metadata is None:
+        return {}
+    expanded: Dict[str, torch.Tensor] = {}
+    for key, tensor in metadata.items():
+        base = tensor
+        if base.numel() == 1:
+            base = base.expand(n_crops * batch_size)
+        elif base.numel() == batch_size:
+            base = base.view(1, batch_size).expand(n_crops, batch_size).reshape(-1)
+        elif base.numel() == n_crops * batch_size:
+            base = base.reshape(-1)
+        else:
+            raise ValueError(
+                f"Unexpected shape for metadata '{key}': {tuple(base.shape)}"
+            )
+        expanded[key] = base.to(device=device, dtype=torch.float32)
+    return expanded
+
+
+def _tensor_to_scalar(value: torch.Tensor | None) -> float | None:
+    if value is None:
+        return None
+    flat = value.flatten()
+    if flat.numel() == 0:
+        return None
+    for item in flat:
+        scalar = item.item()
+        if scalar is None:
+            continue
+        if isinstance(scalar, float) and math.isnan(scalar):
+            continue
+        return float(scalar)
+    return None
+
+
+def _build_forward_kwargs_for_student(
+    metadata: Dict[str, torch.Tensor] | None,
+    n_global_crops: int,
+    n_local_crops: int,
+    batch_size: int,
+    device: torch.device,
+) -> Dict[str, list[Any]]:
+    if metadata is None:
+        return {}
+    global_meta = _expand_metadata_for_crops(
+        metadata, n_global_crops, batch_size, device
+    )
+    local_meta = _expand_metadata_for_crops(metadata, n_local_crops, batch_size, device)
+    kwargs: Dict[str, list[Any]] = {}
+    for key in _BACKBONE_METADATA_KEYS:
+        global_val = global_meta.get(key)
+        local_val = local_meta.get(key)
+        if global_val is None and local_val is None:
+            continue
+        kwargs[key] = [global_val, local_val]
+    return kwargs
+
+
+def _build_forward_kwargs_for_teacher(
+    metadata: Dict[str, torch.Tensor] | None,
+    n_crops: int,
+    batch_size: int,
+    device: torch.device,
+) -> Dict[str, Any]:
+    if metadata is None:
+        return {}
+    expanded = _expand_metadata_for_crops(metadata, n_crops, batch_size, device)
+    return expanded
+    kwargs: Dict[str, Any] = {}
+    for key in _BACKBONE_METADATA_KEYS:
+        if key not in expanded:
+            continue
+        scalar = _tensor_to_scalar(expanded[key])
+        if scalar is not None:
+            kwargs[key] = scalar
+    return kwargs
+
+
+def _prepare_metadata_container(metadata: Any) -> Dict[str, torch.Tensor] | None:
+    if metadata is None:
+        return None
+    if isinstance(metadata, dict) and all(
+        isinstance(v, torch.Tensor) for v in metadata.values()
+    ):
+        return {k: v.clone().detach() for k, v in metadata.items()}
+    if isinstance(metadata, dict):
+        stacked = _stack_metadata([metadata])
+        return stacked if stacked else None
+    if isinstance(metadata, Iterable):
+        stacked = _stack_metadata(metadata)
+        return stacked if stacked else None
+    return None
 
 
 class SSLMetaArch(nn.Module):
@@ -61,14 +235,23 @@ class SSLMetaArch(nn.Module):
 
         self.embed_dim = embed_dim  # D
         self.dino_out_dim = cfg.dino.head_n_prototypes  # K
+        self.uses_volumetric_backbone = hasattr(student_backbone, "cartesian")
 
         logger.info("OPTIONS -- DINO")
         logger.info(f"OPTIONS -- DINO -- loss_weight: {cfg.dino.loss_weight}")
-        logger.info(f"OPTIONS -- DINO -- global_ignore_diagonal: {cfg.dino.global_ignore_diagonal}")
-        logger.info(f"OPTIONS -- DINO -- head_n_prototypes: {cfg.dino.head_n_prototypes}")
-        logger.info(f"OPTIONS -- DINO -- head_bottleneck_dim: {cfg.dino.head_bottleneck_dim}")
+        logger.info(
+            f"OPTIONS -- DINO -- global_ignore_diagonal: {cfg.dino.global_ignore_diagonal}"
+        )
+        logger.info(
+            f"OPTIONS -- DINO -- head_n_prototypes: {cfg.dino.head_n_prototypes}"
+        )
+        logger.info(
+            f"OPTIONS -- DINO -- head_bottleneck_dim: {cfg.dino.head_bottleneck_dim}"
+        )
         logger.info(f"OPTIONS -- DINO -- head_hidden_dim: {cfg.dino.head_hidden_dim}")
-        logger.info(f"OPTIONS -- DINO -- head_norm_last_layer: {cfg.dino.head_norm_last_layer}")
+        logger.info(
+            f"OPTIONS -- DINO -- head_norm_last_layer: {cfg.dino.head_norm_last_layer}"
+        )
         dino_head_class = partial(
             DINOHead,
             in_dim=embed_dim,
@@ -83,36 +266,52 @@ class SSLMetaArch(nn.Module):
 
         logger.info("OPTIONS -- KOLEO")
         logger.info(f"OPTIONS -- KOLEO -- loss_weight: {cfg.dino.koleo_loss_weight}")
-        logger.info(f"OPTIONS -- KOLEO -- distributed: {cfg.dino.koleo_loss_distributed}")
+        logger.info(
+            f"OPTIONS -- KOLEO -- distributed: {cfg.dino.koleo_loss_distributed}"
+        )
         if cfg.dino.koleo_loss_distributed:
             logger.info(f"OPTIONS -- KOLEO -- topk: {cfg.dino.koleo_topk}")
             logger.info(
                 f"OPTIONS -- KOLEO -- distributed_loss_group_size: {cfg.dino.koleo_distributed_loss_group_size}"
             )
-            assert cfg.dino.koleo_distributed_replicas == 0, (
-                "Option `dino.koleo_distributed_replicas` is no longer supported"
-            )
+            assert (
+                cfg.dino.koleo_distributed_replicas == 0
+            ), "Option `dino.koleo_distributed_replicas` is no longer supported"
             self.koleo_loss = KoLeoLossDistributed(
                 topk=cfg.dino.koleo_topk,
                 loss_group_size=cfg.dino.koleo_distributed_loss_group_size,
             )
         else:
-            assert cfg.dino.koleo_topk == 1, "Non-distributed KoLeo loss only supports `dino.koleo_topk=1`"
+            assert (
+                cfg.dino.koleo_topk == 1
+            ), "Non-distributed KoLeo loss only supports `dino.koleo_topk=1`"
             self.koleo_loss = KoLeoLoss()
 
         logger.info("OPTIONS -- IBOT")
         logger.info(f"OPTIONS -- IBOT -- loss_weight: {cfg.ibot.loss_weight}")
-        logger.info(f"OPTIONS -- IBOT masking -- ibot_mask_ratio_tuple: {cfg.ibot.mask_ratio_min_max}")
-        logger.info(f"OPTIONS -- IBOT masking -- ibot_mask_sample_probability: {cfg.ibot.mask_sample_probability}")
-
-        assert 0 <= cfg.ibot.mask_ratio_min_max[0] < cfg.ibot.mask_ratio_min_max[1] <= 1, (
-            "provide a valid cfg.ibot.mask_ratio_min_max"
+        logger.info(
+            f"OPTIONS -- IBOT masking -- ibot_mask_ratio_tuple: {cfg.ibot.mask_ratio_min_max}"
         )
-        assert 0 <= cfg.ibot.mask_sample_probability <= 1, "provide a positive mask probability for ibot"
-        logger.info(f"OPTIONS -- IBOT -- head_n_prototypes: {cfg.ibot.head_n_prototypes}")
-        logger.info(f"OPTIONS -- IBOT -- head_bottleneck_dim: {cfg.ibot.head_bottleneck_dim}")
+        logger.info(
+            f"OPTIONS -- IBOT masking -- ibot_mask_sample_probability: {cfg.ibot.mask_sample_probability}"
+        )
+
+        assert (
+            0 <= cfg.ibot.mask_ratio_min_max[0] < cfg.ibot.mask_ratio_min_max[1] <= 1
+        ), "provide a valid cfg.ibot.mask_ratio_min_max"
+        assert (
+            0 <= cfg.ibot.mask_sample_probability <= 1
+        ), "provide a positive mask probability for ibot"
+        logger.info(
+            f"OPTIONS -- IBOT -- head_n_prototypes: {cfg.ibot.head_n_prototypes}"
+        )
+        logger.info(
+            f"OPTIONS -- IBOT -- head_bottleneck_dim: {cfg.ibot.head_bottleneck_dim}"
+        )
         logger.info(f"OPTIONS -- IBOT -- head_hidden_dim: {cfg.ibot.head_hidden_dim}")
-        logger.info(f"OPTIONS -- IBOT -- head_norm_last_layer: {cfg.ibot.head_norm_last_layer}")
+        logger.info(
+            f"OPTIONS -- IBOT -- head_norm_last_layer: {cfg.ibot.head_norm_last_layer}"
+        )
         ibot_head_class = partial(
             DINOHead,
             in_dim=embed_dim,
@@ -129,7 +328,9 @@ class SSLMetaArch(nn.Module):
         self.student = nn.ModuleDict(student_model_dict)
         self.teacher = nn.ModuleDict(teacher_model_dict)
         self.model_ema = self.teacher  # this may be overwritten for distillation
-        logger.info(f"Student and Teacher are built: they are both {cfg.student.arch} network.")
+        logger.info(
+            f"Student and Teacher are built: they are both {cfg.student.arch} network."
+        )
 
         if cfg.distillation.enabled:
             self._setup_distillation()
@@ -158,7 +359,9 @@ class SSLMetaArch(nn.Module):
                 warmup_iterations=iter_per_epoch * schedule_cfg.warmup_epochs,
                 total_iterations=total_iterations,
                 cosine_iterations=(
-                    iter_per_epoch * schedule_cfg.cosine_epochs if "cosine_epochs" in schedule_cfg else None
+                    iter_per_epoch * schedule_cfg.cosine_epochs
+                    if "cosine_epochs" in schedule_cfg
+                    else None
                 ),
             )
 
@@ -179,7 +382,9 @@ class SSLMetaArch(nn.Module):
             if self.has_gram_teacher:
                 self.gram_teacher = nn.ModuleDict(gram_model_dict)
                 self.gram_teacher.requires_grad_(False)
-                logger.info(f"Gram teacher parameter at init: {next(self.gram_teacher.named_parameters())}")
+                logger.info(
+                    f"Gram teacher parameter at init: {next(self.gram_teacher.named_parameters())}"
+                )
             else:
                 self.gram_teacher = None
 
@@ -195,24 +400,44 @@ class SSLMetaArch(nn.Module):
                     warmup_iterations=iter_per_epoch * schedule_cfg.warmup_epochs,
                     total_iterations=total_iterations,
                     cosine_iterations=(
-                        iter_per_epoch * schedule_cfg.cosine_epochs if "cosine_epochs" in schedule_cfg else None
+                        iter_per_epoch * schedule_cfg.cosine_epochs
+                        if "cosine_epochs" in schedule_cfg
+                        else None
                     ),
                 )
-                logger.info(f"Applying gram loss weight schedule instead of `cfg.gram.loss_weight`: {schedule_cfg}")
+                logger.info(
+                    f"Applying gram loss weight schedule instead of `cfg.gram.loss_weight`: {schedule_cfg}"
+                )
             else:
                 self.gram_loss_schedule = None
-            self.gram_ema_teacher = self.cfg.gram.ema_teacher  # If true use the EMA_teacher as gram_teacher
-            self.gram_ckpt = self.cfg.gram.ckpt  # Checkpoint to the first gram teacher model
-            self.gram_img_level = self.cfg.gram.img_level  # Apply the loss on the image, if false on the batch
-            self.gram_tokens_used = self.cfg.gram.tokens_used  # Any value in ["all", "masked", "unmasked"]
+            self.gram_ema_teacher = (
+                self.cfg.gram.ema_teacher
+            )  # If true use the EMA_teacher as gram_teacher
+            self.gram_ckpt = (
+                self.cfg.gram.ckpt
+            )  # Checkpoint to the first gram teacher model
+            self.gram_img_level = (
+                self.cfg.gram.img_level
+            )  # Apply the loss on the image, if false on the batch
+            self.gram_tokens_used = (
+                self.cfg.gram.tokens_used
+            )  # Any value in ["all", "masked", "unmasked"]
             # Update the teacher frequently
-            self.gram_rep_update = self.cfg.gram.rep_update  # bool, if yes the gram teacher will be updated at the freq
-            self.gram_update_frequency = self.cfg.gram.update_frequency  # defined by this var update_frequency
-            self.gram_it_first_update = self.cfg.gram.it_first_update  # after iteration it_first_update is passed.
+            self.gram_rep_update = (
+                self.cfg.gram.rep_update
+            )  # bool, if yes the gram teacher will be updated at the freq
+            self.gram_update_frequency = (
+                self.cfg.gram.update_frequency
+            )  # defined by this var update_frequency
+            self.gram_it_first_update = (
+                self.cfg.gram.it_first_update
+            )  # after iteration it_first_update is passed.
             self.gram_it_load_ema_teacher = (
                 self.cfg.gram.it_load_ema_teacher
             )  # after iteration it_load_ema the ema teacher is loaded into the gram teacher
-            self.gram_compute_stats = self.cfg.gram.compute_stats  # whether to compute auxiliary stats
+            self.gram_compute_stats = (
+                self.cfg.gram.compute_stats
+            )  # whether to compute auxiliary stats
             self.gram_params_lists = None
 
             if self.gram_ema_teacher and self.gram_ckpt is not None:
@@ -235,41 +460,71 @@ class SSLMetaArch(nn.Module):
             logger.info(f"OPTIONS -- GRAM -- ema teacher: {cfg.gram.ema_teacher}")
             logger.info(f"OPTIONS -- GRAM -- ckpt: {cfg.gram.ckpt}")
             if self.cfg.gram.rep_update:
-                logger.info(f"OPTIONS -- GRAM -- repeated update: {cfg.gram.rep_update}")
-                logger.info(f"OPTIONS -- GRAM -- update freq: {cfg.gram.update_frequency}")
-                logger.info(f"OPTIONS -- GRAM -- iteration first update: {cfg.gram.it_first_update}")
+                logger.info(
+                    f"OPTIONS -- GRAM -- repeated update: {cfg.gram.rep_update}"
+                )
+                logger.info(
+                    f"OPTIONS -- GRAM -- update freq: {cfg.gram.update_frequency}"
+                )
+                logger.info(
+                    f"OPTIONS -- GRAM -- iteration first update: {cfg.gram.it_first_update}"
+                )
 
             logger.info(f"OPTIONS -- GRAM -- tokens_used: {cfg.gram.tokens_used}")
-            logger.info(f"OPTIONS -- GRAM -- apply normalization: {cfg.gram.normalized}")
+            logger.info(
+                f"OPTIONS -- GRAM -- apply normalization: {cfg.gram.normalized}"
+            )
             logger.info(f"OPTIONS -- GRAM -- img_level: {cfg.gram.img_level}")
             logger.info(f"OPTIONS -- GRAM -- remove_neg: {cfg.gram.remove_neg}")
-            logger.info(f"OPTIONS -- GRAM -- remove_only_teacher_neg: {cfg.gram.remove_only_teacher_neg}")
+            logger.info(
+                f"OPTIONS -- GRAM -- remove_only_teacher_neg: {cfg.gram.remove_only_teacher_neg}"
+            )
 
             if cfg.crops.gram_teacher_crops_size is None and self.has_gram_teacher:
-                raise ValueError("cfg.crops.gram_teacher_crops_size must be set to use gram loss")
+                raise ValueError(
+                    "cfg.crops.gram_teacher_crops_size must be set to use gram loss"
+                )
             if cfg.crops.gram_teacher_crops_size is not None and self.gram_ema_teacher:
-                raise ValueError("cfg.crops.gram_teacher_crops_size shoud be None when gram.ema_teacher=True")
+                raise ValueError(
+                    "cfg.crops.gram_teacher_crops_size shoud be None when gram.ema_teacher=True"
+                )
 
             self.student_crop_size = cfg.crops.global_crops_size
-            self.gram_global_teacher_resize_method = cfg.gram.global_teacher_resize_method
-            self.gram_global_teacher_resize_antialias = cfg.gram.global_teacher_resize_antialias
-            logger.info(f"OPTIONS -- global crops student/teacher size: {self.student_crop_size}")
-            logger.info(f"OPTIONS -- global crops GRAM teacher size: {cfg.crops.gram_teacher_crops_size}")
-            logger.info(f"OPTIONS -- global crops GRAM teacher resize method: {cfg.gram.global_teacher_resize_method}")
+            self.gram_global_teacher_resize_method = (
+                cfg.gram.global_teacher_resize_method
+            )
+            self.gram_global_teacher_resize_antialias = (
+                cfg.gram.global_teacher_resize_antialias
+            )
+            logger.info(
+                f"OPTIONS -- global crops student/teacher size: {self.student_crop_size}"
+            )
+            logger.info(
+                f"OPTIONS -- global crops GRAM teacher size: {cfg.crops.gram_teacher_crops_size}"
+            )
+            logger.info(
+                f"OPTIONS -- global crops GRAM teacher resize method: {cfg.gram.global_teacher_resize_method}"
+            )
             logger.info(
                 f"OPTIONS -- global crops GRAM teacher resize antialias: {cfg.gram.global_teacher_resize_antialias}"
             )
 
     def _setup_distillation(self):
-        logger.info(f"Performing distillation from {self.cfg.distillation.full_cfg_path}")
+        logger.info(
+            f"Performing distillation from {self.cfg.distillation.full_cfg_path}"
+        )
 
         default_cfg = get_default_config()
         distillation_cfg = OmegaConf.load(self.cfg.distillation.full_cfg_path)
         distillation_cfg = OmegaConf.merge(default_cfg, distillation_cfg)
 
         assert distillation_cfg.ibot.separate_head is True
-        assert distillation_cfg.ibot.head_n_prototypes == self.cfg.ibot.head_n_prototypes
-        assert distillation_cfg.dino.head_n_prototypes == self.cfg.dino.head_n_prototypes
+        assert (
+            distillation_cfg.ibot.head_n_prototypes == self.cfg.ibot.head_n_prototypes
+        )
+        assert (
+            distillation_cfg.dino.head_n_prototypes == self.cfg.dino.head_n_prototypes
+        )
         assert distillation_cfg.student.patch_size == self.cfg.student.patch_size
 
         teacher_model_dict = dict()
@@ -322,7 +577,9 @@ class SSLMetaArch(nn.Module):
             self.gram_teacher.requires_grad_(False)
             self.gram_teacher.eval()
         if self.cfg.student.resume_from_teacher_chkpt:
-            logger.info(f"Loading pretrained weights from {self.cfg.student.resume_from_teacher_chkpt}")
+            logger.info(
+                f"Loading pretrained weights from {self.cfg.student.resume_from_teacher_chkpt}"
+            )
             init_fsdp_model_from_checkpoint(
                 self.student,
                 self.cfg.student.resume_from_teacher_chkpt,
@@ -333,7 +590,9 @@ class SSLMetaArch(nn.Module):
             self.model_ema.load_state_dict(self.student.state_dict())
         if self.cfg.distillation.enabled:
             if self.cfg.distillation.checkpoint_path != "ignore":
-                logger.info(f"Loading teacher to distil from : {self.cfg.distillation.checkpoint_path}")
+                logger.info(
+                    f"Loading teacher to distil from : {self.cfg.distillation.checkpoint_path}"
+                )
                 init_fsdp_model_from_checkpoint(
                     self.teacher,
                     self.cfg.distillation.checkpoint_path,
@@ -342,7 +601,9 @@ class SSLMetaArch(nn.Module):
                     process_group=distributed.get_default_process_group(),
                 )
             else:
-                logger.info("Init teacher to distil from, used for testing purpose only")
+                logger.info(
+                    "Init teacher to distil from, used for testing purpose only"
+                )
                 self.teacher.backbone.init_weights()
                 self.teacher.dino_head.init_weights()
                 self.teacher.ibot_head.init_weights()
@@ -368,12 +629,19 @@ class SSLMetaArch(nn.Module):
         mask_indices_list = data["mask_indices_list"].cuda(non_blocking=True)
         masks_weight = data["masks_weight"].cuda(non_blocking=True)
         n_masked_patches_tensor = data["n_masked_patches"].cuda(non_blocking=True)
+        metadata_entries = data.get("metadata")
+        stacked_metadata = _prepare_metadata_container(metadata_entries)
+        metadata_on_device = _move_metadata_to_device(
+            stacked_metadata, global_crops.device
+        )
 
         if self.has_gram_teacher:
-            assert "collated_gram_teacher_crops" in data, (
-                "no gram teacher crops in the data, have you set cfg.crops.gram_teacher_crops_size?"
+            assert (
+                "collated_gram_teacher_crops" in data
+            ), "no gram teacher crops in the data, have you set cfg.crops.gram_teacher_crops_size?"
+            gram_teacher_crops = data["collated_gram_teacher_crops"].cuda(
+                non_blocking=True
             )
-            gram_teacher_crops = data["collated_gram_teacher_crops"].cuda(non_blocking=True)
         else:
             gram_teacher_crops = None
 
@@ -384,6 +652,7 @@ class SSLMetaArch(nn.Module):
             n_masked_patches_tensor=n_masked_patches_tensor,
             mask_indices_list=mask_indices_list,
             upperbound=data["upperbound"],
+            metadata=metadata_on_device,
         )
 
         # Student output (will trigger an all-gather to unshard)
@@ -393,16 +662,22 @@ class SSLMetaArch(nn.Module):
             upperbound=data["upperbound"],
             masks=masks,
             mask_indices_list=mask_indices_list,
+            metadata=metadata_on_device,
         )
 
         # Gram output
         if self.gram_use_loss:
             gram_global = self.get_gram_teacher_output(
-                gram_teacher_crops.unflatten(0, (n_global_crops, B)) if gram_teacher_crops is not None else None,
+                (
+                    gram_teacher_crops.unflatten(0, (n_global_crops, B))
+                    if gram_teacher_crops is not None
+                    else None
+                ),
                 masks=masks,
                 teacher_global=teacher_global,
                 student_global=student_global,
                 student_global_crops_size=global_crops.shape[-1],
+                metadata=metadata_on_device,
             )
         else:
             gram_global = {}
@@ -433,17 +708,30 @@ class SSLMetaArch(nn.Module):
         mask_indices_list,
         teacher_temp,
         n_masked_patches_tensor,
+        metadata=None,
     ):
-        n_crops, B, rgb, H, W = images.shape
-        images = images.flatten(0, 1)
+        images = self._prepare_backbone_tensor(images)
+        n_crops, B = images.shape[:2]
+        forward_kwargs = _build_forward_kwargs_for_teacher(
+            metadata, n_crops, B, images.device
+        )
+        images = images.reshape(n_crops * B, *images.shape[2:])
+        images = self._cast_for_backbone(images, self.teacher.backbone)
 
-        backbone_out = self.teacher.backbone(images, is_training=True)
+        backbone_out = self.teacher.backbone(images, is_training=True, **forward_kwargs)
         cls = backbone_out["x_norm_clstoken"]  # [n_crops * B, D]
         reg = backbone_out["x_storage_tokens"]  # [n_crops * B, R, D]
-        ibot_patch = backbone_out["x_norm_patchtokens"]  # [n_crops * B, P, D]
+        ibot_patch = backbone_out[
+            "x_norm_patchtokens"
+        ]  # [n_crops * B, P, D] or [n_crops * B, T, P, D]
+        ibot_patch = self._reshape_patch_tokens(ibot_patch)
 
         # IBOT head only on patches that are masked for the student
-        buffer = torch.index_select(ibot_patch.flatten(0, 1), dim=0, index=mask_indices_list)
+        total_teacher_tokens = ibot_patch.shape[0] * ibot_patch.shape[1]
+        mask_indices = self._sanitize_mask_indices(
+            mask_indices_list, total_teacher_tokens, "teacher"
+        )
+        buffer = torch.index_select(ibot_patch.flatten(0, 1), dim=0, index=mask_indices)
         masked_patch_after_head = self.teacher.ibot_head(buffer)
 
         # DINO head on CLS tokens
@@ -463,28 +751,58 @@ class SSLMetaArch(nn.Module):
         return {
             "cls_pre_head": cls.unflatten(0, [n_crops, B]),  # [n_crops, B, D]
             "reg_pre_head": reg.unflatten(0, [n_crops, B]),  # [n_crops, B, R, D]
-            "patch_pre_head": ibot_patch.unflatten(0, [n_crops, B]),  # [n_crops, B, P, D]
-            "cls_after_head": cls_after_head.unflatten(0, [n_crops, B]),  # [n_crops, B, K]
+            "patch_pre_head": ibot_patch.unflatten(
+                0, [n_crops, B]
+            ),  # [n_crops, B, P, D]
+            "cls_after_head": cls_after_head.unflatten(
+                0, [n_crops, B]
+            ),  # [n_crops, B, K]
             "cls_centered": cls_centered,  # [n_crops, B, K]
             "masked_patch_centered": masked_patch_centered,  # [n_masked_patches, K]
         }
 
-    def get_gram_teacher_output(self, images, *, masks, teacher_global, student_global, student_global_crops_size):
+    def get_gram_teacher_output(
+        self,
+        images,
+        *,
+        masks,
+        teacher_global,
+        student_global,
+        student_global_crops_size,
+        metadata=None,
+    ):
         # Get student patch features
-        student_patches = student_global["patch_pre_head"].flatten(0, 1)  # [n_crops * B, P, D]
+        student_patches = student_global["patch_pre_head"].flatten(
+            0, 1
+        )  # [n_crops * B, P, D]
 
         # Get gram targets
         if self.gram_ema_teacher:
-            teacher_patches = teacher_global["patch_pre_head"].flatten(0, 1)  # [n_crops * B, P, D]
+            teacher_patches = teacher_global["patch_pre_head"].flatten(
+                0, 1
+            )  # [n_crops * B, P, D]
         else:
             if not self.gram_teacher_initialized:
-                raise ValueError("Gram teacher has not been initialized. Load a checkpoint or from the EMA teacher.")
-            n_crops, B, rgb, H, W = images.shape
-            images = images.flatten(0, 1)  # [n_crops * B, rgb, H, W]
-
+                raise ValueError(
+                    "Gram teacher has not been initialized. Load a checkpoint or from the EMA teacher."
+                )
+            images = self._prepare_backbone_tensor(images)
+            n_crops, B = images.shape[:2]
+            H = images.shape[-2]
+            forward_kwargs = _build_forward_kwargs_for_teacher(
+                metadata, n_crops, B, images.device
+            )
+            images = images.reshape(
+                n_crops * B, *images.shape[2:]
+            )  # [n_crops * B, C, ...]
+            images = self._cast_for_backbone(images, self.gram_teacher.backbone)
             with torch.no_grad():
-                backbone_out = self.gram_teacher.backbone(images, is_training=True)
-            teacher_patches = backbone_out["x_norm_patchtokens"]  # [n_crops * B, P_T, D]
+                backbone_out = self.gram_teacher.backbone(
+                    images, is_training=True, **forward_kwargs
+                )
+            teacher_patches = backbone_out[
+                "x_norm_patchtokens"
+            ]  # [n_crops * B, P_T, D]
 
             # Downsample Gram teacher features if needed
             if teacher_patches.shape[1] != student_patches.shape[1]:
@@ -492,7 +810,9 @@ class SSLMetaArch(nn.Module):
                 assert teacher_patches.shape[1] == N**2
                 N_student = student_global_crops_size // self.cfg.student.patch_size
                 assert student_patches.shape[1] == N_student**2
-                patches_hw = teacher_patches.transpose(-2, -1).unflatten(-1, (N, N))  # [n_crops * B, D, N, N]
+                patches_hw = teacher_patches.transpose(-2, -1).unflatten(
+                    -1, (N, N)
+                )  # [n_crops * B, D, N, N]
                 patches_hw = torch.nn.functional.interpolate(
                     patches_hw,
                     size=(N_student, N_student),
@@ -523,17 +843,37 @@ class SSLMetaArch(nn.Module):
             "orig_teacher_patches": orig_teacher_patches,  # [n_crops * B, P, D]
         }
 
-    def get_student_output(self, *, global_crops, local_crops, upperbound, masks, mask_indices_list):
-        n_global_crops, B, rgb, H, W = global_crops.shape
-        n_local_crops, B, rgb, H, W = local_crops.shape
+    def get_student_output(
+        self,
+        *,
+        global_crops,
+        local_crops,
+        upperbound,
+        masks,
+        mask_indices_list,
+        metadata=None,
+    ):
+        n_global_crops, B = global_crops.shape[:2]
+        n_local_crops = local_crops.shape[0]
 
-        global_crops = global_crops.flatten(0, 1)
+        global_crops = self._prepare_backbone_tensor(global_crops)
+        local_crops = self._prepare_backbone_tensor(local_crops)
+        global_inputs = global_crops.reshape(
+            n_global_crops * B, *global_crops.shape[2:]
+        )
+        local_inputs = local_crops.reshape(n_local_crops * B, *local_crops.shape[2:])
+        global_inputs = self._cast_for_backbone(global_inputs, self.student.backbone)
+        local_inputs = self._cast_for_backbone(local_inputs, self.student.backbone)
 
-        # Forward global and local crops through the student backbone jointly
+        forward_kwargs = _build_forward_kwargs_for_student(
+            metadata, n_global_crops, n_local_crops, B, global_crops.device
+        )
+
         global_out, local_out = self.student.backbone(
-            [global_crops, local_crops.flatten(0, 1)],
+            [global_inputs, local_inputs],
             masks=[masks if not self.is_distillation_enabled else None, None],
             is_training=True,
+            **forward_kwargs,
         )
         g_cls, g_reg, g_patch = (
             global_out["x_norm_clstoken"],
@@ -546,8 +886,18 @@ class SSLMetaArch(nn.Module):
             local_out["x_norm_patchtokens"],
         )
 
+        g_patch = self._reshape_patch_tokens(g_patch)
+        l_patch = self._reshape_patch_tokens(l_patch)
+
+        total_student_tokens = g_patch.shape[0] * g_patch.shape[1]
+        mask_indices = self._sanitize_mask_indices(
+            mask_indices_list, total_student_tokens, "student"
+        )
+
         # IBOT head only on masked patches
-        masked_patches_pre_head = torch.index_select(g_patch.flatten(0, 1), dim=0, index=mask_indices_list)
+        masked_patches_pre_head = torch.index_select(
+            g_patch.flatten(0, 1), dim=0, index=mask_indices
+        )
         global_masked_patch_after_head = self.student.ibot_head(masked_patches_pre_head)
 
         # DINO head on CLS tokens (all in one pass)
@@ -557,22 +907,40 @@ class SSLMetaArch(nn.Module):
         ]
         sizes = [x.shape[0] for x in buffer]
         buffer = torch.cat(buffer, dim=0)  # [n_global_crops * B + n_local_crops * B, D]
-        buffer = self.student.dino_head(buffer)  # [n_global_crops * B + n_local_crops * B, K]
+        buffer = self.student.dino_head(
+            buffer
+        )  # [n_global_crops * B + n_local_crops * B, K]
         buffer = torch.split_with_sizes(buffer, sizes, dim=0)
 
         global_out = {
-            "cls_pre_head": g_cls.unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, D]
-            "reg_pre_head": g_reg.unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, R, D]
-            "patch_pre_head": g_patch.unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, P, D]
-            "cls_after_head": buffer[0].unflatten(0, [n_global_crops, B]),  # [n_global_crops, B, K],
+            "cls_pre_head": g_cls.unflatten(
+                0, [n_global_crops, B]
+            ),  # [n_global_crops, B, D]
+            "reg_pre_head": g_reg.unflatten(
+                0, [n_global_crops, B]
+            ),  # [n_global_crops, B, R, D]
+            "patch_pre_head": g_patch.unflatten(
+                0, [n_global_crops, B]
+            ),  # [n_global_crops, B, P, D]
+            "cls_after_head": buffer[0].unflatten(
+                0, [n_global_crops, B]
+            ),  # [n_global_crops, B, K],
             "masked_patch_after_head": global_masked_patch_after_head,  # [n_masked_patches, K]
             "masked_patch_pre_head": masked_patches_pre_head,  # [n_masked_patches, D]
         }
         local_out = {
-            "cls_pre_head": l_cls.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, D]
-            "reg_pre_head": l_reg.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, R, D]
-            "patch_pre_head": l_patch.unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, P, D]
-            "cls_after_head": buffer[1].unflatten(0, [n_local_crops, B]),  # [n_local_crops, B, K],
+            "cls_pre_head": l_cls.unflatten(
+                0, [n_local_crops, B]
+            ),  # [n_local_crops, B, D]
+            "reg_pre_head": l_reg.unflatten(
+                0, [n_local_crops, B]
+            ),  # [n_local_crops, B, R, D]
+            "patch_pre_head": l_patch.unflatten(
+                0, [n_local_crops, B]
+            ),  # [n_local_crops, B, P, D]
+            "cls_after_head": buffer[1].unflatten(
+                0, [n_local_crops, B]
+            ),  # [n_local_crops, B, K],
         }
 
         return global_out, local_out
@@ -596,7 +964,9 @@ class SSLMetaArch(nn.Module):
 
         # Loss scales like in DINOv2, these are multiplied with the loss weights from the config
         dino_global_terms = (
-            n_global_crops * (n_global_crops - 1) if self.dino_global_ignore_diagonal else n_global_crops**2
+            n_global_crops * (n_global_crops - 1)
+            if self.dino_global_ignore_diagonal
+            else n_global_crops**2
         )
         dino_local_terms = n_global_crops * n_local_crops
         dino_global_scale = dino_global_terms / (dino_global_terms + dino_local_terms)
@@ -617,7 +987,12 @@ class SSLMetaArch(nn.Module):
             local_weight = 1.0
 
         loss_dict["dino_local_loss_weight"] = local_weight
-        loss_accumulator += self.dino_loss_weight * dino_local_scale * local_weight * dino_local_crops_loss
+        loss_accumulator += (
+            self.dino_loss_weight
+            * dino_local_scale
+            * local_weight
+            * dino_local_crops_loss
+        )
 
         # DINO global loss: compare post-head CLS tokens: student(global crops) vs. teacher(global crops)
         dino_global_crops_loss = self.dino_loss(
@@ -626,10 +1001,15 @@ class SSLMetaArch(nn.Module):
             ignore_diagonal=self.dino_global_ignore_diagonal,
         )
         loss_dict["dino_global_crops_loss"] = dino_global_crops_loss
-        loss_accumulator += self.dino_loss_weight * dino_global_scale * dino_global_crops_loss
+        loss_accumulator += (
+            self.dino_loss_weight * dino_global_scale * dino_global_crops_loss
+        )
 
         # Koleo: regularize pre-head CLS tokens of student(global crops)
-        koleo_loss = sum(self.koleo_loss(x) for x in student_global["cls_pre_head"]) / n_global_crops
+        koleo_loss = (
+            sum(self.koleo_loss(x) for x in student_global["cls_pre_head"])
+            / n_global_crops
+        )
         loss_dict["koleo_loss"] = koleo_loss
         loss_accumulator += self.dino_koleo_loss_weight * koleo_scale * koleo_loss
 
@@ -711,7 +1091,9 @@ class SSLMetaArch(nn.Module):
             student_param_list = []
             teacher_param_list = []
             for k in self.student.keys():
-                for ms, mt in zip(self.student[k].parameters(), self.model_ema[k].parameters()):
+                for ms, mt in zip(
+                    self.student[k].parameters(), self.model_ema[k].parameters()
+                ):
                     student_param_list += [ms]
                     teacher_param_list += [mt]
             self.ema_params_lists = (student_param_list, teacher_param_list)
@@ -729,7 +1111,9 @@ class SSLMetaArch(nn.Module):
             teacher_param_list = []
             gramteacher_param_list = []
             for k in self.gram_teacher.keys():
-                for mgt, mt in zip(self.gram_teacher[k].parameters(), self.teacher[k].parameters()):
+                for mgt, mt in zip(
+                    self.gram_teacher[k].parameters(), self.teacher[k].parameters()
+                ):
                     gramteacher_param_list += [mgt]
                     teacher_param_list += [mt]
             self.gram_params_lists = (gramteacher_param_list, teacher_param_list)
@@ -740,7 +1124,146 @@ class SSLMetaArch(nn.Module):
             torch._foreach_mul_(gramteacher_param_list, m)
             torch._foreach_add_(gramteacher_param_list, teacher_param_list, alpha=1 - m)
 
+    def _prepare_backbone_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
+        if not self.uses_volumetric_backbone:
+            return tensor
+        if tensor.dim() == 5:
+            # (n_crops, B, T, H, W) -> add channel dim
+            return tensor.unsqueeze(2)
+        if tensor.dim() == 6:
+            return tensor
+        raise ValueError(
+            f"Unexpected tensor shape for volumetric backbone: {tensor.shape}"
+        )
+
+    @staticmethod
+    def _get_backbone_dtype(module: nn.Module) -> torch.dtype | None:
+        patch_embed = getattr(module, "patch_embed", None)
+        if patch_embed is not None:
+            for param in patch_embed.parameters():
+                return param.dtype
+        for param in module.parameters():
+            return param.dtype
+        return None
+
+    def _cast_for_backbone(
+        self, tensor: torch.Tensor, module: nn.Module
+    ) -> torch.Tensor:
+        target_dtype = None
+        if self.uses_volumetric_backbone:
+            dtype_name = getattr(self.cfg.compute_precision, "param_dtype", "fp32")
+            dtype_lookup = {
+                "bf16": torch.bfloat16,
+                "fp16": torch.float16,
+                "fp32": torch.float32,
+            }
+            target_dtype = dtype_lookup.get(dtype_name, torch.float32)
+        if target_dtype is None:
+            target_dtype = self._get_backbone_dtype(module)
+        if target_dtype is None or tensor.dtype == target_dtype:
+            return tensor
+        return tensor.to(dtype=target_dtype)
+
+    @staticmethod
+    def _reshape_patch_tokens(tokens: torch.Tensor) -> torch.Tensor:
+        if tokens.dim() == 4:
+            B, T, P, D = tokens.shape
+            return tokens.reshape(B, T * P, D)
+        return tokens
+
+    @staticmethod
+    def _sanitize_mask_indices(
+        indices: torch.Tensor, total_tokens: int, context: str
+    ) -> torch.Tensor:
+        if indices.numel() == 0:
+            return indices
+        max_idx = indices.max()
+        if max_idx.item() >= total_tokens:
+            logger.warning(
+                "%s mask indices (%d) exceed available tokens (%d); clamping.",
+                context,
+                max_idx.item(),
+                total_tokens,
+            )
+            indices = indices.clamp_max(total_tokens - 1)
+        return indices
+
     def build_data_augmentation_dino(self, cfg):
+        img_size = getattr(cfg.student, "img_size", None)
+        temporal_hint = getattr(cfg.crops, "temporal_size", None)
+        use_volume_aug = False
+        temporal_dim = None
+        if isinstance(img_size, Sequence) and len(img_size) == 3:
+            temporal_dim = int(img_size[0])
+            use_volume_aug = True
+        elif temporal_hint is not None:
+            temporal_dim = int(temporal_hint)
+            use_volume_aug = temporal_dim > 1
+
+        if use_volume_aug and temporal_dim is not None:
+
+            def _resolve_size(value):
+                if isinstance(value, Sequence):
+                    data = list(value)
+                    if len(data) == 3:
+                        return tuple(int(v) for v in data)
+                    if len(data) == 1:
+                        spatial = int(data[0])
+                        return (temporal_dim, spatial, spatial)
+                spatial = int(value)
+                return (temporal_dim, spatial, spatial)
+
+            global_size = _resolve_size(cfg.crops.global_crops_size)
+            local_size = _resolve_size(cfg.crops.local_crops_size)
+            gram_size = (
+                _resolve_size(cfg.crops.gram_teacher_crops_size)
+                if cfg.crops.gram_teacher_crops_size is not None
+                else None
+            )
+            temporal_global_scale = getattr(
+                cfg.crops, "temporal_global_crops_scale", (1.0, 1.0)
+            )
+            temporal_local_scale = getattr(
+                cfg.crops, "temporal_local_crops_scale", (1.0, 1.0)
+            )
+            resize_temporal_dim = getattr(
+                cfg.crops, "resize_temporal_dim", True
+            )
+            teacher_no_color_jitter = getattr(
+                cfg.crops, "teacher_no_color_jitter", False
+            )
+            intensity_jitter = getattr(
+                cfg.crops, "intensity_jitter", (0.9, 1.1)
+            )
+            intensity_offset = getattr(
+                cfg.crops, "intensity_offset", (-0.05, 0.05)
+            )
+            blur_kernel_size = getattr(cfg.crops, "blur_kernel_size", 3)
+            blur_sigma = getattr(cfg.crops, "blur_sigma", 1.0)
+
+            return DataAugmentationDINO3D(
+                cfg.crops.global_crops_scale,
+                cfg.crops.local_crops_scale,
+                cfg.crops.local_crops_number,
+                global_crops_size=global_size,
+                local_crops_size=local_size,
+                temporal_global_crops_scale=temporal_global_scale,
+                temporal_local_crops_scale=temporal_local_scale,
+                gram_teacher_crops_size=gram_size,
+                gram_teacher_no_distortions=cfg.crops.gram_teacher_no_distortions,
+                teacher_no_color_jitter=teacher_no_color_jitter,
+                local_crops_subset_of_global_crops=cfg.crops.localcrops_subset_of_globalcrops,
+                horizontal_flips=cfg.crops.horizontal_flips,
+                mean=cfg.crops.rgb_mean,
+                std=cfg.crops.rgb_std,
+                intensity_jitter=intensity_jitter,
+                intensity_offset=intensity_offset,
+                blur_kernel_size=blur_kernel_size,
+                blur_sigma=blur_sigma,
+                share_intensity_jitter=cfg.crops.share_color_jitter,
+                resize_temporal_dim=resize_temporal_dim,
+            )
+
         return DataAugmentationDINO(
             cfg.crops.global_crops_scale,
             cfg.crops.local_crops_scale,
@@ -749,7 +1272,11 @@ class SSLMetaArch(nn.Module):
             local_crops_size=cfg.crops.local_crops_size,
             gram_teacher_crops_size=cfg.crops.gram_teacher_crops_size,
             gram_teacher_no_distortions=cfg.crops.gram_teacher_no_distortions,
+            teacher_no_color_jitter=getattr(
+                cfg.crops, "teacher_no_color_jitter", False
+            ),
             local_crops_subset_of_global_crops=cfg.crops.localcrops_subset_of_globalcrops,
+            patch_size=cfg.student.patch_size,
             share_color_jitter=cfg.crops.share_color_jitter,
             horizontal_flips=cfg.crops.horizontal_flips,
             mean=cfg.crops.rgb_mean,
@@ -813,4 +1340,6 @@ class SSLMetaArch(nn.Module):
         if global_batch_size is not None:
             catted = catted.narrow(dim=over_dim, start=0, length=global_batch_size)
 
-        return catted.chunk(subgroup_size, dim=over_dim)[distributed.get_subgroup_rank()].clone()
+        return catted.chunk(subgroup_size, dim=over_dim)[
+            distributed.get_subgroup_rank()
+        ].clone()
